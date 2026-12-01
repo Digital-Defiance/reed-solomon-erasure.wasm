@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: corepack enable
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-pack
+        run: cargo install wasm-pack --locked
+      - run: yarn install --immutable
+      - name: Build (wasm + TypeScript)
+        run: yarn build:full
+      - run: yarn lint
+      - run: yarn typecheck
+      - run: cargo test --lib
+      - run: yarn test
+      - run: yarn test:browser
+      - run: yarn test:pack
+      - name: Bounded stress run
+        run: yarn test:stress
+        timeout-minutes: 15
+      - name: Legacy 1.0.2 binary must still fail the regression test (expected failure)
+        run: |
+          if RSE_BACKEND=legacy yarn vitest run tests/repeated-calls.spec.ts; then
+            echo "regression test passed against the 1.0.2 binary: it no longer detects the bug" >&2
+            exit 1
+          fi

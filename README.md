@@ -156,7 +156,14 @@ The package provides multiple build formats:
 | `@digitaldefiance/reed-solomon-erasure.wasm/browser` | CJS/ESM | Browser only | No |
 | `@digitaldefiance/reed-solomon-erasure.wasm/wasm` | Binary | Both | N/A |
 
+The `/wasm` binary is not a plain `WebAssembly.instantiate(bytes)` target. Since 1.0.3 it needs one import (`./reed_solomon_erasure_bg.js` with `__wbindgen_init_externref_table`), a call to `__wbindgen_start()`, and `rs_alloc`/`rs_free` instead of `__wbindgen_malloc`/`__wbindgen_free`. Prefer `fromBytes`; see the [CHANGELOG](CHANGELOG.md) migration table.
+
 Bundlers that support the `"browser"` exports condition (Vite, Webpack 5, Rollup, esbuild) will automatically use the browser build when targeting browser environments.
+
+## Behavior notes
+
+- `encode` and `reconstruct` require `shards.length` to be an exact multiple of `dataShards + parityShards`. Any other length returns `RESULT_ERROR_INCORRECT_SHARD_SIZE` (or throws `RangeError` when it is shorter than the shard count) and leaves the array untouched.
+- `reconstruct` rebuilds missing **data** shards only. Missing parity shards are not regenerated; call `encode` again afterwards.
 
 ## Building from Source
 
@@ -175,7 +182,7 @@ yarn build:full
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md). Version 1.0.3 fixes a defect where a second `reconstruct` on the same instance failed.
+See [CHANGELOG.md](CHANGELOG.md). Version 1.0.4 rejects buffer lengths that are not a multiple of `dataShards + parityShards` (1.0.2 and 1.0.3 silently skewed parity). Version 1.0.3 fixed a defect where a second `reconstruct` on the same instance failed.
 
 ## License
 

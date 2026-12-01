@@ -47,23 +47,35 @@ pub const CONFIG_ERROR_FLAG: u8 = 128;
 // Invalid geometry is reported through the return value. It must never panic: a panic
 // compiles to a wasm trap, and a trap skips the epilogues that restore the shadow
 // stack pointer, so every trap permanently leaks stack until later calls fault.
+//
+// The error value is the complete return code for the caller: configuration errors carry
+// CONFIG_ERROR_FLAG (the wrapper throws), a buffer that is not a whole number of shards is
+// a plain RESULT_ERROR_INCORRECT_SHARD_SIZE (the wrapper returns it, like any other bad input).
 fn prepare(
     data_shards: usize,
     parity_shards: usize,
     shards_len: usize,
-) -> Result<(ReedSolomon, usize), Error> {
+) -> Result<(ReedSolomon, usize), u8> {
+    let config = |error: Error| CONFIG_ERROR_FLAG | result_to_number(Err(error));
     let total_shards = data_shards
         .checked_add(parity_shards)
-        .ok_or(Error::TooManyShards)?;
-    let reed_solomon = ReedSolomon::new(data_shards, parity_shards)?;
+        .ok_or_else(|| config(Error::TooManyShards))?;
+    let reed_solomon = ReedSolomon::new(data_shards, parity_shards).map_err(config)?;
     let shard_size = shards_len / total_shards;
     if shard_size == 0 {
-        return Err(Error::EmptyShard);
+        return Err(config(Error::EmptyShard));
+    }
+    // A buffer that is not an exact multiple of the shard count would be silently
+    // truncated (the tail is never encoded) while the caller's copy-back arithmetic
+    // assumes whole shards. Reject it instead of reporting OK.
+    if shards_len % total_shards != 0 {
+        return Err(result_to_number(Err(Error::IncorrectShardSize)));
     }
     Ok((reed_solomon, shard_size))
 }
+
 // The JS wrapper in src/index.ts owns the buffers: it allocates them with
-// `__wbindgen_malloc`, passes raw pointers here and frees them afterwards.
+// `rs_alloc`, passes raw pointers here and frees them afterwards.
 // Raw pointers keep the exported ABI as plain integers (no externref table or
 // JS imports), which newer wasm-bindgen would otherwise require for `&mut [u8]`.
 //
@@ -79,7 +91,7 @@ pub fn encode(
     let shards = unsafe { std::slice::from_raw_parts_mut(shards_ptr, shards_len) };
     let (reed_solomon, shard_size) = match prepare(data_shards, parity_shards, shards.len()) {
         Ok(prepared) => prepared,
-        Err(error) => return CONFIG_ERROR_FLAG | result_to_number(Err(error)),
+        Err(code) => return code,
     };
 
     let mut separate_slice_shards: Vec<_> = shards
@@ -105,7 +117,7 @@ pub fn reconstruct(
         unsafe { std::slice::from_raw_parts(shards_available_ptr, shards_available_len) };
     let (reed_solomon, shard_size) = match prepare(data_shards, parity_shards, shards.len()) {
         Ok(prepared) => prepared,
-        Err(error) => return CONFIG_ERROR_FLAG | result_to_number(Err(error)),
+        Err(code) => return code,
     };
 
     let mut separate_slice_shards: Vec<_> = shards
@@ -131,18 +143,26 @@ pub fn reconstruct(
 /// released with `rs_free(ptr, len)` using the same `len`.
 #[wasm_bindgen]
 pub fn rs_alloc(len: usize) -> *mut u8 {
-    let mut buffer: Vec<u8> = Vec::with_capacity(len.max(1));
-    let ptr = buffer.as_mut_ptr();
-    std::mem::forget(buffer);
+    let layout = buffer_layout(len);
+    // SAFETY: the layout has a non-zero size. On failure the allocator returns null;
+    // abort (a wasm trap) instead of handing the wrapper a null pointer.
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
     ptr
 }
 
 /// Releases a buffer obtained from `rs_alloc(len)`.
 #[wasm_bindgen]
 pub fn rs_free(ptr: *mut u8, len: usize) {
-    unsafe {
-        drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
-    }
+    // SAFETY: `ptr` came from `rs_alloc(len)`, which used this exact layout.
+    unsafe { std::alloc::dealloc(ptr, buffer_layout(len)) }
+}
+
+// The one layout shared by rs_alloc and rs_free: `len` bytes (at least 1), align 1.
+fn buffer_layout(len: usize) -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(len.max(1), 1).expect("buffer length overflows a Layout")
 }
 
 #[cfg(test)]
@@ -193,6 +213,24 @@ mod tests {
         assert_eq!(encode_vec(&mut vec![0; 5], 4, 2), CONFIG_ERROR_FLAG | RESULT_ERROR_EMPTY_SHARD);
         assert_eq!(reconstruct_vec(&mut vec![0; 48], 0, 2, &[1; 6]), CONFIG_ERROR_FLAG | RESULT_ERROR_TOO_FEW_DATA_SHARDS);
         assert_eq!(reconstruct_vec(&mut vec![], 4, 2, &[1; 6]), CONFIG_ERROR_FLAG | RESULT_ERROR_EMPTY_SHARD);
+    }
+
+    #[test]
+    fn non_divisible_buffer_is_rejected_not_encoded() {
+        let mut shards = vec![7u8; 50];
+        assert_eq!(encode_vec(&mut shards, 4, 2), RESULT_ERROR_INCORRECT_SHARD_SIZE);
+        assert_eq!(shards, vec![7u8; 50]);
+        assert_eq!(reconstruct_vec(&mut shards, 4, 2, &[1; 6]), RESULT_ERROR_INCORRECT_SHARD_SIZE);
+        assert_eq!(encode_vec(&mut vec![0; 3], 1, 1), RESULT_ERROR_INCORRECT_SHARD_SIZE);
+    }
+
+    #[test]
+    fn alloc_free_round_trip() {
+        for len in [0usize, 1, 2, 7, 4096] {
+            let ptr = rs_alloc(len);
+            assert!(!ptr.is_null());
+            rs_free(ptr, len);
+        }
     }
 
     #[test]

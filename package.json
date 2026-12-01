@@ -1,6 +1,6 @@
 {
   "name": "@digitaldefiance/reed-solomon-erasure.wasm",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Reed-Solomon erasure coding compiled to WebAssembly - browser and Node.js compatible",
   "author": "Digital Defiance",
   "license": "MIT",
@@ -73,9 +73,9 @@
     "test:browser": "vitest run --environment jsdom --exclude tests/reed-solomon.spec.ts",
     "test:stress": "RSE_STRESS=1 vitest run --reporter verbose",
     "test:pack": "node scripts/pack-smoke.mjs",
-    "lint": "eslint src --ext .ts",
-    "lint:fix": "eslint src --ext .ts --fix",
-    "typecheck": "tsc --noEmit",
+    "lint": "eslint src tests --ext .ts",
+    "lint:fix": "eslint src tests --ext .ts --fix",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
     "prepublishOnly": "yarn build",
     "publish:public": "npm publish --access public"
   },

@@ -8,6 +8,7 @@ export const STRESS = process.env.RSE_STRESS === '1';
 export const scale = (fast: number, full: number): number => (STRESS ? full : fast);
 
 export const OLD_WASM_PATH = path.join(__dirname, '..', 'fixtures', 'reed_solomon_erasure_bg.1.0.2.wasm');
+export const V103_WASM_PATH = path.join(__dirname, '..', 'fixtures', 'reed_solomon_erasure_bg.1.0.3.wasm');
 export const CURRENT_WASM_PATH = path.join(__dirname, '..', '..', 'src', 'reed_solomon_erasure_bg.wasm');
 
 export interface RS {
@@ -101,6 +102,79 @@ export function newLegacy(): RS {
   };
 }
 
+/**
+ * A fresh instance of the PUBLISHED 1.0.3 binary driven by a copy of the 1.0.3 JS wrapper logic
+ * (rs_alloc/rs_free ABI, shard size NOT floored, so the non-divisible write-back skew is preserved).
+ */
+export function newV103(): RS {
+  interface V103Exports {
+    memory: WebAssembly.Memory;
+    encode(p: number, l: number, k: number, m: number): number;
+    reconstruct(p: number, l: number, k: number, m: number, a: number, al: number): number;
+    rs_alloc(n: number): number;
+    rs_free(p: number, n: number): void;
+    __wbindgen_externrefs: WebAssembly.Table;
+    __wbindgen_start(): void;
+  }
+  let exports: V103Exports | null = null;
+  const imports: WebAssembly.Imports = {
+    './reed_solomon_erasure_bg.js': {
+      __wbindgen_init_externref_table: () => {
+        const table = (exports as V103Exports).__wbindgen_externrefs;
+        table.set(0, undefined);
+        table.set(1024, undefined);
+        table.set(1025, null);
+        table.set(1026, true);
+        table.set(1027, false);
+      },
+    },
+  };
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(V103_WASM_PATH)), imports);
+  const ex = instance.exports as unknown as V103Exports;
+  exports = ex;
+  ex.__wbindgen_start();
+  const view = () => new Uint8Array(ex.memory.buffer);
+  const CONFIG = 128;
+  const check = (result: number) => {
+    if (result >= CONFIG) throw new RangeError(`Invalid shard configuration (${result - CONFIG})`);
+  };
+  return {
+    memory: () => ex.memory,
+    encode(shards, k, m) {
+      const len = shards.length;
+      const ptr = ex.rs_alloc(len) >>> 0;
+      try {
+        view().set(shards, ptr);
+        const size = len / (k + m);
+        const result = ex.encode(ptr, len, k, m);
+        if (result === 0) shards.set(view().subarray(ptr + size * k, ptr + len), size * k);
+        check(result);
+        return result;
+      } finally {
+        ex.rs_free(ptr, len);
+      }
+    },
+    reconstruct(shards, k, m, available) {
+      const len = shards.length;
+      const alen = available.length;
+      const ptr = ex.rs_alloc(len) >>> 0;
+      let aptr = 0;
+      try {
+        aptr = ex.rs_alloc(alen) >>> 0;
+        view().set(shards, ptr);
+        view().set(available.map((v) => (v ? 1 : 0)), aptr);
+        const size = len / (k + m);
+        const result = ex.reconstruct(ptr, len, k, m, aptr, alen);
+        if (result === 0) shards.set(view().subarray(ptr, ptr + size * k));
+        check(result);
+        return result;
+      } finally {
+        if (aptr !== 0) ex.rs_free(aptr, alen);
+        ex.rs_free(ptr, len);
+      }
+    },
+  };
+}
 /**
  * The instance the regression tests run against. `RSE_BACKEND=legacy` points
  * them at the 1.0.2 binary so the "fails before the fix" run is reproducible.
@@ -199,8 +273,21 @@ export function eraseAndRecover(
   const work = enc.shards.slice();
   for (const i of erasure.missing) work.fill(0, i * shardSize, (i + 1) * shardSize);
   const code = rs.reconstruct(work, k, m, erasure.available);
-  if (code === 0 && Buffer.compare(work.subarray(0, shardSize * k), enc.original) !== 0) {
-    throw new Error(`recovered bytes differ (k=${k} m=${m} size=${shardSize} missing=${erasure.missing})`);
+  if (code !== 0) return code;
+  const where = `k=${k} m=${m} size=${shardSize} missing=${erasure.missing}`;
+  if (Buffer.compare(work.subarray(0, shardSize * k), enc.original) !== 0) {
+    throw new Error(`recovered bytes differ (${where})`);
+  }
+  const parityMissing = erasure.missing.some((i) => i >= k);
+  if (!parityMissing) {
+    // Nothing in the parity region was erased, so the whole buffer must equal the encoded input.
+    if (Buffer.compare(work, enc.shards) !== 0) throw new Error(`buffer differs after reconstruct (${where})`);
+  } else {
+    // reconstruct rebuilds data shards only. A follow-up encode must regenerate every parity shard identically.
+    const reencoded = work.slice();
+    const reCode = rs.encode(reencoded, k, m);
+    if (reCode !== 0) throw new Error(`re-encode returned ${reCode} (${where})`);
+    if (Buffer.compare(reencoded, enc.shards) !== 0) throw new Error(`re-encoded parity differs (${where})`);
   }
   return code;
 }

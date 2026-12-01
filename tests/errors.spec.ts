@@ -36,15 +36,15 @@ describe('error paths', () => {
     }
   });
 
-  it('RESULT_ERROR_TOO_MANY_SHARDS (2) when the buffer length leaves a remainder that forms extra shards, then recovery', async () => {
+  it('RESULT_ERROR_INCORRECT_SHARD_SIZE (9) when the buffer is not a whole number of shards, then recovery', async () => {
     const rs = await newCurrent();
     const rand = prng(7);
-    // 3 bytes with k=1 m=1 gives shard size 1 and therefore 3 shards instead of 2.
-    expect(rs.encode(new Uint8Array(3), 1, 1)).toBe(R.RESULT_ERROR_TOO_MANY_SHARDS);
-    expect(rs.reconstruct(new Uint8Array(3), 1, 1, [true, false])).toBe(R.RESULT_ERROR_TOO_MANY_SHARDS);
+    // 1.0.3 answered 2 (too many shards) for 3 bytes with k=1 m=1 and OK for 50 bytes with k=4 m=2.
+    expect(rs.encode(new Uint8Array(3), 1, 1)).toBe(R.RESULT_ERROR_INCORRECT_SHARD_SIZE);
+    expect(rs.reconstruct(new Uint8Array(3), 1, 1, [true, false])).toBe(R.RESULT_ERROR_INCORRECT_SHARD_SIZE);
+    expect(rs.encode(new Uint8Array(50), 4, 2)).toBe(R.RESULT_ERROR_INCORRECT_SHARD_SIZE);
     healthy(rs, rand);
   });
-
   it('configuration errors throw a RangeError that names the cause', async () => {
     const rs = await newCurrent();
     expect(() => rs.encode(new Uint8Array(16), 0, 2)).toThrow(RangeError);
