@@ -1,19 +1,32 @@
 import { describe, it, expect } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
+import { execSync } from 'child_process';
 import { createRequire } from 'module';
 import { pathToFileURL } from 'url';
 import { encodeRandom, eraseAndRecover, makeErasure, MODES, prng, randInt, RS } from './helpers/common';
 
 const root = path.join(__dirname, '..');
 const dist = path.join(root, 'dist');
-const built = fs.existsSync(path.join(dist, 'index.js')) && fs.existsSync(path.join(dist, 'index.mjs'));
+const isBuilt = () =>
+  ['index.js', 'index.mjs', 'browser.js', 'browser.mjs', 'reed_solomon_erasure_bg.wasm'].every((f) => fs.existsSync(path.join(dist, f)));
+// In CI a missing dist/ is a failure, never a skip. Locally the suite builds it first.
+// RSE_REQUIRE_DIST=1 forces the CI behaviour anywhere.
+const requireDist = Boolean(process.env.CI) || process.env.RSE_REQUIRE_DIST === '1';
+if (!isBuilt() && !requireDist) {
+  execSync('yarn build', { cwd: root, stdio: 'inherit' });
+}
 const req = createRequire(__filename);
 // The Node entry (index.*) loads its wasm from disk and is not meant for jsdom, where `window` flips it into fetch mode.
 const nodeOnly = typeof window === 'undefined';
 
+interface PackageClass {
+  encode(s: Uint8Array, k: number, m: number): number;
+  reconstruct(s: Uint8Array, k: number, m: number, a: boolean[]): number;
+  exports: { memory: WebAssembly.Memory };
+}
 /** Adapts a built package class to the test helpers' RS shape. */
-function adapt(rs: any): RS {
+function adapt(rs: PackageClass): RS {
   return {
     encode: (s, k, m) => rs.encode(s, k, m),
     reconstruct: (s, k, m, a) => rs.reconstruct(s, k, m, a),
@@ -32,9 +45,12 @@ function exercise(rs: RS, seed: number, rounds = 400): void {
   }
 }
 
+it('dist/ exists (run `yarn build` first; CI and RSE_REQUIRE_DIST=1 never build or skip)', () => {
+  expect(isBuilt(), 'dist/ is missing or incomplete').toBe(true);
+});
 const wasmBytes = () => fs.readFileSync(path.join(dist, 'reed_solomon_erasure_bg.wasm'));
 
-describe.skipIf(!built)('built dist outputs (run `yarn build` first)', () => {
+describe('built dist outputs', () => {
   it('dist wasm is byte-identical to src wasm and to browser/ copy', () => {
     const src = fs.readFileSync(path.join(root, 'src', 'reed_solomon_erasure_bg.wasm'));
     expect(Buffer.compare(wasmBytes(), src)).toBe(0);

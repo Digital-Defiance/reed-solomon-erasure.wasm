@@ -22,5 +22,12 @@
     "@typescript-eslint/no-explicit-any": "warn",
     "no-console": "warn"
   },
-  "ignorePatterns": ["dist", "browser", "node_modules", "*.js"]
+  "overrides": [
+    {
+      "files": ["tests/**/*.ts"],
+      "parserOptions": { "project": "./tsconfig.test.json" },
+      "rules": { "no-console": "off" }
+    }
+  ],
+  "ignorePatterns": ["dist", "browser", "node_modules", "*.js", "tests/basic.ts"]
 }

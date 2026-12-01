@@ -18,11 +18,6 @@ interface IWasm {
     __wbindgen_start(): void;
 }
 
-/**
- * Builds the import object the wasm-bindgen generated module expects, plus a
- * `bind` function that finishes initialization once the instance exists.
- * The module only needs its externref table seeded; it has no other imports.
- */
 /** Set by the wasm module on a return value when the shard configuration itself is invalid. */
 const CONFIG_ERROR_FLAG = 128;
 
@@ -34,6 +29,11 @@ function throwIfInvalidConfiguration(result: number): void {
     }
 }
 
+/**
+ * Builds the import object the wasm-bindgen generated module expects, plus a
+ * `bind` function that finishes initialization once the instance exists.
+ * The module only needs its externref table seeded; it has no other imports.
+ */
 function createWasmImports(): { imports: WebAssembly.Imports; bind: (instance: WebAssembly.Instance) => IWasm } {
     let exports: IWasm | null = null;
     const imports: WebAssembly.Imports = {
@@ -193,7 +193,7 @@ export class ReedSolomonErasure {
         const shardsPointer = exports.rs_alloc(shardsLength) >>> 0;
         try {
             this.getUint8Memory().set(shards, shardsPointer);
-            const shardSize = shardsLength / (dataShards + parityShards);
+            const shardSize = Math.floor(shardsLength / (dataShards + parityShards));
             const result = exports.encode(shardsPointer, shardsLength, dataShards, parityShards);
             if (result === ReedSolomonErasure.RESULT_OK) {
                 shards.set(
@@ -231,7 +231,7 @@ export class ReedSolomonErasure {
                 shardsAvailable.map((value) => value ? 1 : 0),
                 shardsAvailablePointer,
             );
-            const shardSize = shardsLength / (dataShards + parityShards);
+            const shardSize = Math.floor(shardsLength / (dataShards + parityShards));
             const result = exports.reconstruct(
                 shardsPointer,
                 shardsLength,

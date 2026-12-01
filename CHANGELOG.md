@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.0.4
+
+### Fixed
+- **Silent parity corruption.** A buffer whose length was not a multiple of `dataShards + parityShards`
+  but still yielded a valid shard count (for example 50 bytes with k=4, m=2) returned `RESULT_OK` while
+  parity was written one byte off in the caller's array. Present in 1.0.2 and 1.0.3. `encode` and
+  `reconstruct` now return `RESULT_ERROR_INCORRECT_SHARD_SIZE` (9) for every such length and leave
+  the buffer untouched. Inputs that are a whole number of shards behave exactly as in 1.0.3 (byte-identical).
+  - Behaviour change: a length such as 3 bytes with k=1, m=1 used to return `RESULT_ERROR_TOO_MANY_SHARDS` (2)
+    and now returns 9. Buffers shorter than `k + m` still throw `RangeError`.
+  - Both wrappers also floor the shard size, so the JS side cannot miscompute an offset.
+- `rs_alloc` / `rs_free` use `std::alloc::alloc` / `dealloc` with one explicit `Layout`, instead of relying
+  on `Vec::with_capacity` allocating exactly the requested size.
+
+### Build and tooling
+- `wasm-bindgen` is pinned to `=0.2.130`, the version the hand-written glue in `src/index.ts` and
+  `src/browser.ts` matches. `tests/wasm-abi.spec.ts` parses the built `.wasm` and fails on any change to its
+  imports, exports, signatures or externref table.
+- Added a CI workflow (`.github/workflows/ci.yml`).
+- Tests are now typechecked (`tsconfig.test.json`) and linted.
+- `tests/dist.spec.ts` fails instead of skipping when `dist/` is missing in CI (`CI` or `RSE_REQUIRE_DIST=1`);
+  locally it builds first.
+- Parity-only erasure cases now assert real behaviour (see `TESTING.md`). `reconstruct` rebuilds data
+  shards only; call `encode` again to regenerate erased parity.
+- Added a 1.0.3 vs 1.0.4 compatibility corpus. `target/` is gitignored, the duplicate `readme.md` is removed.
+
+### Note on 1.0.3 and the `./wasm` entry point
+1.0.3 changed the ABI of the `@digitaldefiance/reed-solomon-erasure.wasm/wasm` binary in a patch release.
+Code that instantiates that binary by hand and was written for 1.0.2 breaks on `^1.0.2`:
+
+| | 1.0.2 | 1.0.3 and later |
+|---|---|---|
+| Imports | none | `./reed_solomon_erasure_bg.js` with `__wbindgen_init_externref_table` |
+| Allocation | `__wbindgen_malloc(len)`, `__wbindgen_free(ptr, len)` | `rs_alloc(len)`, `rs_free(ptr, len)` (same `len` for both) |
+| Startup | none | call `__wbindgen_start()` after instantiation |
+| `encode` | `(ptr, len, k, m)` | unchanged |
+| `reconstruct` | `(ptr, len, k, m, flagsPtr, flagsLen)` | unchanged |
+
+Migration: use `ReedSolomonErasure.fromBytes` / `fromBase64` / `fromUrl`, which handle all of this. If you
+instantiate by hand, copy `createWasmImports` from `src/index.ts`. Users of the JS API are unaffected.
+Strict semver would have made this 2.0.0; it shipped as 1.0.3 and is documented here instead.
+
 ## 1.0.3
 
 Fixes the repeated-call defect: after one successful `reconstruct` on an instance, the next

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { newCurrent, newLegacy, prng, randInt, randomBytes, scale, makeErasure, MODES, hex } from './helpers/common';
+import { newCurrent, newLegacy, newV103, prng, randInt, randomBytes, scale, makeErasure, MODES, hex } from './helpers/common';
 
 /**
  * Parity is persisted data: 1.0.3 must emit exactly the bytes 1.0.2 did.
@@ -45,5 +45,42 @@ describe('output compatibility with 1.0.2', () => {
     }
     expect(compared).toBe(CASES);
     console.log(`[RESULT] compat: ${compared} cases, parity+recovery byte-identical to fresh 1.0.2 (seed 20240207)`);
+  });
+
+  it(`1.0.3 vs 1.0.4: ${CASES} seeded valid cases are byte-identical (codes, parity, recovered bytes, full buffers)`, async () => {
+    const rand = prng(20261201);
+    const longLived = await newCurrent();
+    const longOld = newV103();
+    for (let i = 0; i < CASES; i++) {
+      const k = randInt(rand, 1, 32);
+      const m = randInt(rand, 1, 32);
+      const size = i % 10 === 0 ? randInt(rand, 1000, 70000) : randInt(rand, 1, 300);
+      const input = new Uint8Array(size * (k + m));
+      input.set(randomBytes(rand, size * k));
+      const a = input.slice();
+      const b = input.slice();
+      const c = input.slice();
+      const d = input.slice();
+      const codeOld = newV103().encode(a, k, m);
+      expect(codeOld).toBe(0);
+      expect((await newCurrent()).encode(b, k, m)).toBe(codeOld);
+      expect(longLived.encode(c, k, m)).toBe(codeOld);
+      expect(longOld.encode(d, k, m)).toBe(codeOld);
+      expect(hex(b), `case ${i} k=${k} m=${m} size=${size}`).toBe(hex(a));
+      expect(hex(c), `case ${i} long-lived`).toBe(hex(a));
+      expect(hex(d)).toBe(hex(a));
+      const er = makeErasure(rand, k, m, MODES[i % MODES.length]);
+      const damaged = a.slice();
+      for (const idx of er.missing) damaged.fill(0, idx * size, (idx + 1) * size);
+      const r1 = damaged.slice();
+      const r2 = damaged.slice();
+      const r3 = damaged.slice();
+      expect(newV103().reconstruct(r1, k, m, er.available)).toBe(0);
+      expect((await newCurrent()).reconstruct(r2, k, m, er.available)).toBe(0);
+      expect(longLived.reconstruct(r3, k, m, er.available)).toBe(0);
+      expect(hex(r2), `reconstruct case ${i}`).toBe(hex(r1));
+      expect(hex(r3), `reconstruct case ${i} long-lived`).toBe(hex(r1));
+    }
+    console.log(`[RESULT] compat-1.0.3: ${CASES} cases, codes + parity + recovery byte-identical to fresh 1.0.3 (seed 20261201)`);
   });
 });
