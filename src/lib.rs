@@ -4,8 +4,6 @@ extern crate wasm_bindgen;
 use reed_solomon_erasure::*;
 use wasm_bindgen::prelude::*;
 
-#[global_allocator]
-static ALLOC: wee_alloc::WeeAlloc = wee_alloc::WeeAlloc::INIT;
 
 pub const RESULT_OK: u8 = 0;
 pub const RESULT_ERROR_TOO_FEW_SHARDS: u8 = 1;
@@ -41,10 +39,48 @@ fn result_to_number(result: Result<(), Error>) -> u8 {
     };
 }
 
+// Set on the return value when the geometry itself is invalid (data/parity shard
+// counts, or a buffer too small for them). The JS wrapper turns these into thrown
+// errors, as 1.0.2 did when this case trapped; the low bits hold the RESULT_* code.
+pub const CONFIG_ERROR_FLAG: u8 = 128;
+
+// Invalid geometry is reported through the return value. It must never panic: a panic
+// compiles to a wasm trap, and a trap skips the epilogues that restore the shadow
+// stack pointer, so every trap permanently leaks stack until later calls fault.
+fn prepare(
+    data_shards: usize,
+    parity_shards: usize,
+    shards_len: usize,
+) -> Result<(ReedSolomon, usize), Error> {
+    let total_shards = data_shards
+        .checked_add(parity_shards)
+        .ok_or(Error::TooManyShards)?;
+    let reed_solomon = ReedSolomon::new(data_shards, parity_shards)?;
+    let shard_size = shards_len / total_shards;
+    if shard_size == 0 {
+        return Err(Error::EmptyShard);
+    }
+    Ok((reed_solomon, shard_size))
+}
+// The JS wrapper in src/index.ts owns the buffers: it allocates them with
+// `__wbindgen_malloc`, passes raw pointers here and frees them afterwards.
+// Raw pointers keep the exported ABI as plain integers (no externref table or
+// JS imports), which newer wasm-bindgen would otherwise require for `&mut [u8]`.
+//
+// SAFETY (both exports): `shards_ptr` must point to `shards_len` writable bytes,
+// and `shards_available_ptr` (reconstruct) to `shards_available_len` readable bytes.
 #[wasm_bindgen]
-pub fn encode(shards: &mut [u8], data_shards: usize, parity_shards: usize) -> u8 {
-    let reed_solomon = ReedSolomon::new(data_shards, parity_shards).unwrap();
-    let shard_size = shards.len() / (data_shards + parity_shards);
+pub fn encode(
+    shards_ptr: *mut u8,
+    shards_len: usize,
+    data_shards: usize,
+    parity_shards: usize,
+) -> u8 {
+    let shards = unsafe { std::slice::from_raw_parts_mut(shards_ptr, shards_len) };
+    let (reed_solomon, shard_size) = match prepare(data_shards, parity_shards, shards.len()) {
+        Ok(prepared) => prepared,
+        Err(error) => return CONFIG_ERROR_FLAG | result_to_number(Err(error)),
+    };
 
     let mut separate_slice_shards: Vec<_> = shards
         .chunks_exact_mut(shard_size)
@@ -57,13 +93,20 @@ pub fn encode(shards: &mut [u8], data_shards: usize, parity_shards: usize) -> u8
 
 #[wasm_bindgen]
 pub fn reconstruct(
-    shards: &mut [u8],
+    shards_ptr: *mut u8,
+    shards_len: usize,
     data_shards: usize,
     parity_shards: usize,
-    shards_available: &[u8]
+    shards_available_ptr: *const u8,
+    shards_available_len: usize,
 ) -> u8 {
-    let reed_solomon = ReedSolomon::new(data_shards, parity_shards).unwrap();
-    let shard_size = shards.len() / (data_shards + parity_shards);
+    let shards = unsafe { std::slice::from_raw_parts_mut(shards_ptr, shards_len) };
+    let shards_available =
+        unsafe { std::slice::from_raw_parts(shards_available_ptr, shards_available_len) };
+    let (reed_solomon, shard_size) = match prepare(data_shards, parity_shards, shards.len()) {
+        Ok(prepared) => prepared,
+        Err(error) => return CONFIG_ERROR_FLAG | result_to_number(Err(error)),
+    };
 
     let mut separate_slice_shards: Vec<_> = shards
         .chunks_exact_mut(shard_size)
@@ -82,4 +125,85 @@ pub fn reconstruct(
             &shards_available_slice
         )
     );
+}
+
+/// Allocates `len` bytes in WASM linear memory for the JS wrapper. Must be
+/// released with `rs_free(ptr, len)` using the same `len`.
+#[wasm_bindgen]
+pub fn rs_alloc(len: usize) -> *mut u8 {
+    let mut buffer: Vec<u8> = Vec::with_capacity(len.max(1));
+    let ptr = buffer.as_mut_ptr();
+    std::mem::forget(buffer);
+    ptr
+}
+
+/// Releases a buffer obtained from `rs_alloc(len)`.
+#[wasm_bindgen]
+pub fn rs_free(ptr: *mut u8, len: usize) {
+    unsafe {
+        drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_ERRORS: [(Error, u8); 13] = [
+        (Error::TooFewShards, RESULT_ERROR_TOO_FEW_SHARDS),
+        (Error::TooManyShards, RESULT_ERROR_TOO_MANY_SHARDS),
+        (Error::TooFewDataShards, RESULT_ERROR_TOO_FEW_DATA_SHARDS),
+        (Error::TooManyDataShards, RESULT_ERROR_TOO_MANY_DATA_SHARDS),
+        (Error::TooFewParityShards, RESULT_ERROR_TOO_FEW_PARITY_SHARDS),
+        (Error::TooManyParityShards, RESULT_ERROR_TOO_MANY_PARITY_SHARDS),
+        (Error::TooFewBufferShards, RESULT_ERROR_TOO_FEW_BUFFER_SHARDS),
+        (Error::TooManyBufferShards, RESULT_ERROR_TOO_MANY_BUFFER_SHARDS),
+        (Error::IncorrectShardSize, RESULT_ERROR_INCORRECT_SHARD_SIZE),
+        (Error::TooFewShardsPresent, RESULT_ERROR_TOO_FEW_SHARDS_PRESENT),
+        (Error::EmptyShard, RESULT_ERROR_EMPTY_SHARD),
+        (Error::InvalidShardFlags, RESULT_ERROR_INVALID_SHARD_FLAGS),
+        (Error::InvalidIndex, RESULT_ERROR_INVALID_INDEX),
+    ];
+
+    #[test]
+    fn every_error_maps_to_its_result_code() {
+        for (error, code) in ALL_ERRORS.iter() {
+            assert_eq!(result_to_number(Err(error.clone())), *code);
+        }
+        assert_eq!(result_to_number(Ok(())), RESULT_OK);
+        let codes: Vec<u8> = ALL_ERRORS.iter().map(|(_, code)| *code).collect();
+        assert_eq!(codes, (1..=13).collect::<Vec<u8>>());
+    }
+
+    fn encode_vec(shards: &mut Vec<u8>, k: usize, m: usize) -> u8 {
+        encode(shards.as_mut_ptr(), shards.len(), k, m)
+    }
+
+    fn reconstruct_vec(shards: &mut Vec<u8>, k: usize, m: usize, flags: &[u8]) -> u8 {
+        reconstruct(shards.as_mut_ptr(), shards.len(), k, m, flags.as_ptr(), flags.len())
+    }
+
+    #[test]
+    fn invalid_geometry_returns_codes_instead_of_panicking() {
+        assert_eq!(encode_vec(&mut vec![0; 16], 0, 2), CONFIG_ERROR_FLAG | RESULT_ERROR_TOO_FEW_DATA_SHARDS);
+        assert_eq!(encode_vec(&mut vec![0; 32], 4, 0), CONFIG_ERROR_FLAG | RESULT_ERROR_TOO_FEW_PARITY_SHARDS);
+        assert_eq!(encode_vec(&mut vec![0; 257], 200, 57), CONFIG_ERROR_FLAG | RESULT_ERROR_TOO_MANY_SHARDS);
+        assert_eq!(encode_vec(&mut vec![0; 48], usize::MAX, 2), CONFIG_ERROR_FLAG | RESULT_ERROR_TOO_MANY_SHARDS);
+        assert_eq!(encode_vec(&mut vec![], 4, 2), CONFIG_ERROR_FLAG | RESULT_ERROR_EMPTY_SHARD);
+        assert_eq!(encode_vec(&mut vec![0; 5], 4, 2), CONFIG_ERROR_FLAG | RESULT_ERROR_EMPTY_SHARD);
+        assert_eq!(reconstruct_vec(&mut vec![0; 48], 0, 2, &[1; 6]), CONFIG_ERROR_FLAG | RESULT_ERROR_TOO_FEW_DATA_SHARDS);
+        assert_eq!(reconstruct_vec(&mut vec![], 4, 2, &[1; 6]), CONFIG_ERROR_FLAG | RESULT_ERROR_EMPTY_SHARD);
+    }
+
+    #[test]
+    fn reconstruct_reports_flag_and_presence_errors() {
+        let mut shards = vec![7u8; 48];
+        assert_eq!(encode_vec(&mut shards, 4, 2), RESULT_OK);
+        assert_eq!(reconstruct_vec(&mut shards.clone(), 4, 2, &[1; 5]), RESULT_ERROR_INVALID_SHARD_FLAGS);
+        assert_eq!(
+            reconstruct_vec(&mut shards.clone(), 4, 2, &[0, 0, 0, 1, 1, 1]),
+            RESULT_ERROR_TOO_FEW_SHARDS_PRESENT
+        );
+        assert_eq!(reconstruct_vec(&mut shards, 4, 2, &[1, 0, 1, 1, 1, 1]), RESULT_OK);
+    }
 }

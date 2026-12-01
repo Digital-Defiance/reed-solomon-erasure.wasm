@@ -160,7 +160,7 @@ Bundlers that support the `"browser"` exports condition (Vite, Webpack 5, Rollup
 
 ## Building from Source
 
-Requires [wasm-pack](https://rustwasm.github.io/wasm-pack/installer/) for WASM compilation.
+Requires [wasm-pack](https://rustwasm.github.io/wasm-pack/installer/) and the `wasm32-unknown-unknown` Rust target (`rustup target add wasm32-unknown-unknown`) for WASM compilation. Run it with the rustup toolchain's `cargo` first on `PATH`.
 
 ```bash
 # Install dependencies
@@ -172,6 +172,10 @@ yarn build
 # Full build including WASM compilation
 yarn build:full
 ```
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md). Version 1.0.3 fixes a defect where a second `reconstruct` on the same instance failed.
 
 ## License
 

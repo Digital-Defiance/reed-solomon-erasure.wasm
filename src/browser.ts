@@ -11,9 +11,51 @@
 interface IWasm {
     memory: WebAssembly.Memory;
     encode(shardsPointer: number, shardsLength: number, dataShards: number, parityShards: number): number;
-    reconstruct(shardsPointer: number, shardsLength: number, dataShards: number, parityShards: number, e: number, f: number): number;
-    __wbindgen_malloc(length: number): number;
-    __wbindgen_free(pointer: number, length: number): void;
+    reconstruct(shardsPointer: number, shardsLength: number, dataShards: number, parityShards: number, shardsAvailablePointer: number, shardsAvailableLength: number): number;
+    rs_alloc(length: number): number;
+    rs_free(pointer: number, length: number): void;
+    __wbindgen_externrefs: WebAssembly.Table;
+    __wbindgen_start(): void;
+}
+
+/**
+ * Builds the import object the wasm-bindgen generated module expects, plus a
+ * `bind` function that finishes initialization once the instance exists.
+ * The module only needs its externref table seeded; it has no other imports.
+ */
+/** Set by the wasm module on a return value when the shard configuration itself is invalid. */
+const CONFIG_ERROR_FLAG = 128;
+
+function throwIfInvalidConfiguration(result: number): void {
+    if (result >= CONFIG_ERROR_FLAG) {
+        throw new RangeError(
+            `Invalid shard configuration: ${ReedSolomonErasure.getResultMessage(result - CONFIG_ERROR_FLAG)}`,
+        );
+    }
+}
+
+function createWasmImports(): { imports: WebAssembly.Imports; bind: (instance: WebAssembly.Instance) => IWasm } {
+    let exports: IWasm | null = null;
+    const imports: WebAssembly.Imports = {
+        './reed_solomon_erasure_bg.js': {
+            __wbindgen_init_externref_table: () => {
+                const table = (exports as IWasm).__wbindgen_externrefs;
+                table.set(0, undefined);
+                table.set(1024, undefined);
+                table.set(1025, null);
+                table.set(1026, true);
+                table.set(1027, false);
+            },
+        },
+    };
+    return {
+        imports,
+        bind: (instance) => {
+            exports = instance.exports as unknown as IWasm;
+            exports.__wbindgen_start();
+            return exports;
+        },
+    };
 }
 
 // Cached WASM instance for singleton pattern
@@ -97,8 +139,9 @@ export class ReedSolomonErasure {
         if (typeof WebAssembly.instantiateStreaming === 'function') {
             try {
                 // Clone response in case we need to fall back
-                const { instance } = await WebAssembly.instantiateStreaming(response.clone());
-                return new ReedSolomonErasure(instance.exports as unknown as IWasm);
+                const wasm = createWasmImports();
+                const { instance } = await WebAssembly.instantiateStreaming(response.clone(), wasm.imports);
+                return new ReedSolomonErasure(wasm.bind(instance));
             } catch {
                 // Fall through to ArrayBuffer method
             }
@@ -116,8 +159,9 @@ export class ReedSolomonErasure {
      */
     public static fromBytes(bytes: BufferSource): ReedSolomonErasure {
         const module = new WebAssembly.Module(bytes);
-        const instance = new WebAssembly.Instance(module);
-        return new ReedSolomonErasure(instance.exports as unknown as IWasm);
+        const wasm = createWasmImports();
+        const instance = new WebAssembly.Instance(module, wasm.imports);
+        return new ReedSolomonErasure(wasm.bind(instance));
     }
 
     /**
@@ -146,25 +190,22 @@ export class ReedSolomonErasure {
     public encode(shards: Uint8Array, dataShards: number, parityShards: number): number {
         const exports = this.exports;
         const shardsLength = shards.length;
-        const shardsPointer = exports.__wbindgen_malloc(shardsLength);
-        
-        this.getUint8Memory().set(shards, shardsPointer);
-
-        const shardSize = shardsLength / (dataShards + parityShards);
-        const result = exports.encode(shardsPointer, shardsLength, dataShards, parityShards);
-
-        if (result === ReedSolomonErasure.RESULT_OK) {
-            shards.set(
-                this.getUint8Memory().subarray(
-                    shardsPointer + shardSize * dataShards,
-                    shardsPointer + shardsLength
-                ),
-                shardSize * dataShards
-            );
+        const shardsPointer = exports.rs_alloc(shardsLength) >>> 0;
+        try {
+            this.getUint8Memory().set(shards, shardsPointer);
+            const shardSize = shardsLength / (dataShards + parityShards);
+            const result = exports.encode(shardsPointer, shardsLength, dataShards, parityShards);
+            if (result === ReedSolomonErasure.RESULT_OK) {
+                shards.set(
+                    this.getUint8Memory().subarray(shardsPointer + shardSize * dataShards, shardsPointer + shardsLength),
+                    shardSize * dataShards,
+                );
+            }
+            throwIfInvalidConfiguration(result);
+            return result;
+        } finally {
+            exports.rs_free(shardsPointer, shardsLength);
         }
-
-        exports.__wbindgen_free(shardsPointer, shardsLength);
-        return result;
     }
 
     /**
@@ -176,45 +217,42 @@ export class ReedSolomonErasure {
      * @param shardsAvailable - Boolean array indicating which shards are valid
      * @returns Result code (RESULT_OK on success)
      */
-    public reconstruct(
-        shards: Uint8Array,
-        dataShards: number,
-        parityShards: number,
-        shardsAvailable: boolean[]
-    ): number {
+    public reconstruct(shards: Uint8Array, dataShards: number, parityShards: number, shardsAvailable: boolean[]): number {
         const exports = this.exports;
         const shardsLength = shards.length;
-        const shardsPointer = exports.__wbindgen_malloc(shardsLength);
-        
-        this.getUint8Memory().set(shards, shardsPointer);
-
         const shardsAvailableLength = shardsAvailable.length;
-        const shardsAvailablePointer = exports.__wbindgen_malloc(shardsAvailableLength);
-        this.getUint8Memory().set(
-            shardsAvailable.map((value) => value ? 1 : 0),
-            shardsAvailablePointer
-        );
-
-        const shardSize = shardsLength / (dataShards + parityShards);
-        const result = exports.reconstruct(
-            shardsPointer,
-            shardsLength,
-            dataShards,
-            parityShards,
-            shardsAvailablePointer,
-            shardsAvailableLength
-        );
-
-        if (result === ReedSolomonErasure.RESULT_OK) {
-            shards.set(
-                this.getUint8Memory().subarray(shardsPointer, shardsPointer + shardSize * dataShards)
+        const shardsPointer = exports.rs_alloc(shardsLength) >>> 0;
+        let shardsAvailablePointer = 0;
+        try {
+            shardsAvailablePointer = exports.rs_alloc(shardsAvailableLength) >>> 0;
+            // Re-fetch the memory view after every allocation: allocating can grow (and detach) the buffer.
+            this.getUint8Memory().set(shards, shardsPointer);
+            this.getUint8Memory().set(
+                shardsAvailable.map((value) => value ? 1 : 0),
+                shardsAvailablePointer,
             );
+            const shardSize = shardsLength / (dataShards + parityShards);
+            const result = exports.reconstruct(
+                shardsPointer,
+                shardsLength,
+                dataShards,
+                parityShards,
+                shardsAvailablePointer,
+                shardsAvailableLength,
+            );
+            if (result === ReedSolomonErasure.RESULT_OK) {
+                shards.set(
+                    this.getUint8Memory().subarray(shardsPointer, shardsPointer + shardSize * dataShards),
+                );
+            }
+            throwIfInvalidConfiguration(result);
+            return result;
+        } finally {
+            if (shardsAvailablePointer !== 0) {
+                exports.rs_free(shardsAvailablePointer, shardsAvailableLength);
+            }
+            exports.rs_free(shardsPointer, shardsLength);
         }
-
-        exports.__wbindgen_free(shardsPointer, shardsLength);
-        exports.__wbindgen_free(shardsAvailablePointer, shardsAvailableLength);
-        
-        return result;
     }
 
     /**
