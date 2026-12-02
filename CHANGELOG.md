@@ -1,4 +1,11 @@
 # Changelog
+## 1.0.5
+### Security
+- Rust: `smallvec` 0.6.10 -> 0.6.14 (Cargo.lock only; fixes the buffer-overflow and double-free advisories in the
+  shipped `.wasm`). The `.wasm` bytes change (sha256 55d1d4b6... -> aa3695b2...), the public API and ABI do not.
+- Dev tooling upgraded to clear the Dependabot alerts (vitest 4, jsdom 31, eslint 10 with flat config, typescript-eslint 8,
+  refreshed transitive dependencies, `tar` resolution). None of it is shipped. See SECURITY-AUDIT.md.
+- Removed the stale package-lock.json; yarn.lock is authoritative.
 
 ## 1.0.4
 
